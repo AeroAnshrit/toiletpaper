@@ -117,10 +117,84 @@ function getGeometry() {
     };
 }
 
-function spawnFallingStrip(stripLength, startDropOffset, swayAtTear, vxInitial) {
+// Special sheets: sheet 5 = smiling flower, sheet 7 = text
+const SHEET_ART = { 5: 'flower', 7: 'text' };
+
+function arcLengthFor(R) {
+    return R * ((-Math.PI * 0.5 + 0.235 + Math.PI * 2) - (Math.PI + 0.06));
+}
+
+// Roll coordinate of a sheet's centre (sheet 1 is the one hanging at start)
+function sheetCenterCoord(n) {
+    return (n - 1.5) * SHEET_LENGTH;
+}
+
+function drawSheetArt(kind, cx, cy, w, angle) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+    ctx.setLineDash([]);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (kind === 'flower') {
+        const s = Math.min(w * 0.11, SHEET_LENGTH * 0.09);
+        const fy = -s * 1.2;
+        ctx.lineWidth = Math.max(2, s * 0.09);
+        // stem (two red lines)
+        ctx.strokeStyle = '#E53935';
+        for (const off of [-s * 0.12, s * 0.12]) {
+            ctx.beginPath();
+            ctx.moveTo(off, fy + s * 1.1);
+            ctx.quadraticCurveTo(off + s * 0.25, fy + s * 2.6, off - s * 0.1, fy + s * 4.0);
+            ctx.stroke();
+        }
+        // petals
+        ctx.strokeStyle = '#111111';
+        ctx.fillStyle = '#FFFFFF';
+        const petals = 12;
+        for (let i = 0; i < petals; i++) {
+            const a = (i / petals) * Math.PI * 2;
+            ctx.beginPath();
+            ctx.ellipse(Math.cos(a) * s * 1.35, fy + Math.sin(a) * s * 1.35, s * 0.55, s * 0.36, a, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+        }
+        // face
+        ctx.beginPath();
+        ctx.arc(0, fy, s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#111111';
+        for (const ex of [-s * 0.32, s * 0.32]) {
+            ctx.beginPath();
+            ctx.ellipse(ex, fy - s * 0.15, s * 0.08, s * 0.13, 0, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.fillStyle = '#F8A5B5';
+        for (const ex of [-s * 0.55, s * 0.55]) {
+            ctx.beginPath();
+            ctx.ellipse(ex, fy + s * 0.2, s * 0.14, s * 0.08, 0, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.beginPath();
+        ctx.arc(0, fy + s * 0.1, s * 0.3, Math.PI * 0.15, Math.PI * 0.85);
+        ctx.stroke();
+    } else if (kind === 'text') {
+        const size = Math.min(w * 0.2, SHEET_LENGTH * 0.2);
+        ctx.fillStyle = '#111111';
+        ctx.font = '600 ' + size + 'px "Nirmala UI", "Noto Sans Devanagari", "Mangal", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('फुटकी', 0, 0);
+    }
+    ctx.restore();
+}
+
+function spawnFallingStrip(stripLength, startDropOffset, swayAtTear, vxInitial, coordTop) {
     if (stripLength <= 4) return;
     state.fallingStrips.push({
         length: stripLength,
+        coordTop: coordTop,
         yOffset: startDropOffset,
         xOffset: swayAtTear,
         vy: Math.max(2.5, state.velocity * 0.8),
@@ -173,7 +247,8 @@ function tearSheet(vxDirection) {
             tornLength,
             bestDistFromTangent,
             state.sideSway,
-            vxDirection * 4.5
+            vxDirection * 4.5,
+            state.unrolledTotal - arcLength - bestDistFromTangent
         );
         state.hangingLength = bestDistFromTangent;
         state.sideSwayVel = -vxDirection * 3.5;
@@ -200,7 +275,8 @@ function applyPull(deltaY) {
                 state.hangingLength,
                 0,
                 state.sideSway,
-                state.sideSwayVel * 1.5
+                state.sideSwayVel * 1.5,
+                state.unrolledTotal - arcLengthFor(getGeometry().outerRadius)
             );
             state.hangingLength = 0;
             state.velocity = 0;
@@ -429,6 +505,30 @@ function render() {
             ctx.lineTo(pRightX, pRightY);
             ctx.stroke();
         }
+
+        // Special sheet art on the hanging part
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(leftTangentX, leftTangentY);
+        ctx.lineTo(rightTangentX, rightTangentY);
+        ctx.lineTo(rightTangentX + swayOffset, rightTangentY + visibleDrop);
+        ctx.lineTo(leftTangentX + swayOffset, leftTangentY + visibleDrop);
+        ctx.closePath();
+        ctx.clip();
+        const paperW = Math.abs(rightTangentX - leftTangentX);
+        const slant = Math.atan2(rightTangentY - leftTangentY, rightTangentX - leftTangentX);
+        for (const n in SHEET_ART) {
+            const d = state.unrolledTotal - sheetCenterCoord(Number(n));
+            const drop = d - arcLength;
+            if (drop > -SHEET_LENGTH * 0.6 && drop < visibleDrop + SHEET_LENGTH * 0.6) {
+                const t = visibleDrop > 0 ? Math.max(0, drop) / visibleDrop : 0;
+                drawSheetArt(SHEET_ART[n],
+                    (leftTangentX + rightTangentX) * 0.5 + swayOffset * t,
+                    (leftTangentY + rightTangentY) * 0.5 + drop,
+                    paperW, slant);
+            }
+        }
+        ctx.restore();
         ctx.restore();
     }
 
@@ -464,6 +564,27 @@ function render() {
             ctx.moveTo(baseLeftX, baseLeftY + d);
             ctx.lineTo(baseRightX, baseRightY + d);
             ctx.stroke();
+        }
+
+        if (strip.coordTop !== undefined) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(baseLeftX, baseLeftY);
+            ctx.lineTo(baseRightX, baseRightY);
+            ctx.lineTo(baseRightX, baseRightY + strip.length);
+            ctx.lineTo(baseLeftX, baseLeftY + strip.length);
+            ctx.closePath();
+            ctx.clip();
+            const sw = Math.abs(baseRightX - baseLeftX);
+            const sa = Math.atan2(baseRightY - baseLeftY, baseRightX - baseLeftX);
+            for (const n in SHEET_ART) {
+                const off = strip.coordTop - sheetCenterCoord(Number(n));
+                if (off > -SHEET_LENGTH && off < strip.length + SHEET_LENGTH) {
+                    drawSheetArt(SHEET_ART[n], (baseLeftX + baseRightX) * 0.5,
+                        (baseLeftY + baseRightY) * 0.5 + off, sw, sa);
+                }
+            }
+            ctx.restore();
         }
 
         ctx.restore();
