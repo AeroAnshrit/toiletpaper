@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Paper Toilet</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+html, body { width: 100%; height: 100%; overflow: hidden; background-color: #000000; touch-action: none; }
+canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+canvas:active { cursor: grabbing; }
+</style>
+</head>
+<body>
+<!-- Pure Full-Viewport Canvas: Zero UI, Zero Text, Zero Audio -->
+<canvas id="tpCanvas"></canvas>
+<script>
+const canvas = document.getElementById('tpCanvas');
+const ctx = canvas.getContext('2d');
+
+// Exact Palette matching the reference screenshots
+const COLORS = {
+    bg: '#000000',
+    paperWhite: '#FFFFFF',
+    sideGray: '#D9D9D9',
+    underShadowGray: '#555555',
+    perforation: '#111111'
+};
+
+// Simulation Constants matching reference sheet spacing (~285px per sheet)
+const SHEET_LENGTH = 400;
+const TOTAL_ROLL_CAPACITY = 36 * SHEET_LENGTH;
+const INITIAL_HANG = 320;
+
+let width = 0;
+let height = 0;
+let dpr = 1;
+
+// Physics, Tearing & Permanent Depletion State
+const state = {
+    unrolledTotal: 0,
+    hangingLength: INITIAL_HANG,
+    velocity: 0,
+    isDragging: false,
+    lastY: 0,
+    lastX: 0,
+    pointerVelY: 0,
+    pointerVelX: 0,
+    sideSway: 0,
+    sideSwayVel: 0,
+    tearProgress: 0,
+    isFinished: false,
+    fallingStrips: []
+};
+
+/**
+ * Resizes the canvas to match the full viewport with crisp HiDPI scaling
+ */
+function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+window.addEventListener('resize', resize);
+resize();
+
+/**
+ * Computes responsive isometric geometry matching the reference proportions (~115px outer, ~52px core)
+ */
+function getGeometry() {
+    const minDim = Math.min(width, height);
+    const isPortrait = height > width;
+
+    // Compact reference scale (~115px outer radius on standard desktop)
+    const unit = isPortrait
+        ? minDim * 0.36
+        : minDim * 0.30;
+
+    // Remaining paper fraction (1.0 = full roll, 0.0 = down to core)
+    const remaining = Math.max(0, 1 - state.unrolledTotal / TOTAL_ROLL_CAPACITY);
+
+    const innerRadius = unit * (52 / 115);
+    const maxOuterRadius = unit;
+    // Area-accurate radius depletion down to the bare core
+    const outerRadius = Math.sqrt(
+        innerRadius * innerRadius + remaining * (maxOuterRadius * maxOuterRadius - innerRadius * innerRadius)
+    );
+
+    // Isometric cylinder depth vector (~13.5 degrees upward-left from right face)
+    const depthLen = unit * 1.48;
+    const isoAngle = Math.PI + 0.235;
+    const dx = Math.cos(isoAngle) * depthLen;
+    const dy = Math.sin(isoAngle) * depthLen;
+
+    // Center of the right circular side face
+    const rightCenterX = width * 0.5 + (-dx * 0.42);
+    const rightCenterY = (isPortrait ? height * 0.42 : height * 0.47) + (-dy * 0.32);
+
+    // Center of the left back circular face
+    const leftCenterX = rightCenterX + dx;
+    const leftCenterY = rightCenterY + dy;
+
+    return {
+        rightCenterX,
+        rightCenterY,
+        leftCenterX,
+        leftCenterY,
+        dx,
+        dy,
+        outerRadius,
+        innerRadius,
+        remaining
+    };
+}
+
+function spawnFallingStrip(stripLength, startDropOffset, swayAtTear, vxInitial) {
+    if (stripLength <= 4) return;
+    state.fallingStrips.push({
+        length: stripLength,
+        yOffset: startDropOffset,
+        xOffset: swayAtTear,
+        vy: Math.max(2.5, state.velocity * 0.8),
+        vx: vxInitial,
+        rot: 0,
+        vRot: vxInitial * 0.0022
+    });
+}
+
+function tearSheet(vxDirection) {
+    if (state.isFinished || state.hangingLength <= 35) return;
+
+    const g = getGeometry();
+    const topAngle = -Math.PI * 0.5 + 0.235;
+    const tangentAngle = Math.PI + 0.06;
+    const arcLength = g.outerRadius * ((topAngle + Math.PI * 2) - tangentAngle);
+    const phase = state.unrolledTotal % SHEET_LENGTH;
+
+    // Find the nearest perforation line on the hanging strip
+    let bestDistFromTangent = -1;
+    let minDiff = Infinity;
+
+    for (let dist = phase; dist < arcLength + state.hangingLength; dist += SHEET_LENGTH) {
+        const dropDist = dist - arcLength;
+        if (dropDist > 30 && dropDist < state.hangingLength - 18) {
+            // Prefer perforation lines lower or near middle of visible sheet
+            const targetSpot = Math.min(state.hangingLength * 0.65, SHEET_LENGTH * 1.15);
+            const diff = Math.abs(dropDist - targetSpot);
+            if (diff < minDiff) {
+                minDiff = diff;
+                bestDistFromTangent = dropDist;
+            }
+        }
+    }
+
+    // Fallback: tear at the first visible perforation line or default sheet length
+    if (bestDistFromTangent < 0) {
+        for (let dist = phase; dist < arcLength + state.hangingLength; dist += SHEET_LENGTH) {
+            const dropDist = dist - arcLength;
+            if (dropDist > 20) {
+                bestDistFromTangent = dropDist;
+                break;
+            }
+        }
+    }
+
+    if (bestDistFromTangent > 0 && bestDistFromTangent < state.hangingLength) {
+        const tornLength = state.hangingLength - bestDistFromTangent;
+        spawnFallingStrip(
+            tornLength,
+            bestDistFromTangent,
+            state.sideSway,
+            vxDirection * 4.5
+        );
+        state.hangingLength = bestDistFromTangent;
+        state.sideSwayVel = -vxDirection * 3.5;
+        state.tearProgress = 0;
+    }
+}
+
+function applyPull(deltaY) {
+    if (state.isFinished) return;
+
+    if (deltaY > 0) {
+        const remainingCapacity = TOTAL_ROLL_CAPACITY - state.unrolledTotal;
+        const actualPull = Math.min(deltaY, remainingCapacity);
+
+        state.unrolledTotal += actualPull;
+        state.hangingLength += actualPull;
+
+        // Permanently finish once all paper on the roll is unrolled
+        if (state.unrolledTotal >= TOTAL_ROLL_CAPACITY - 0.5) {
+            state.unrolledTotal = TOTAL_ROLL_CAPACITY;
+            state.isFinished = true;
+            // Detach the final remaining sheet so it falls away permanently
+            spawnFallingStrip(
+                state.hangingLength,
+                0,
+                state.sideSway,
+                state.sideSwayVel * 1.5
+            );
+            state.hangingLength = 0;
+            state.velocity = 0;
+        }
+    } else if (deltaY < 0) {
+        // Gentle rewinding allowed only while paper still exists
+        const maxRewind = Math.min(-deltaY, Math.max(0, state.hangingLength - 65), state.unrolledTotal);
+        if (maxRewind > 0) {
+            state.unrolledTotal -= maxRewind;
+            state.hangingLength -= maxRewind;
+        }
+    }
+}
+
+// Pointer & Touch Events
+function handleDown(x, y) {
+    state.isDragging = true;
+    state.lastX = x;
+    state.lastY = y;
+    state.pointerVelY = 0;
+    state.pointerVelX = 0;
+    state.velocity *= 0.2;
+}
+
+function handleMove(x, y) {
+    if (!state.isDragging) return;
+    const dy = y - state.lastY;
+    const dx = x - state.lastX;
+
+    state.pointerVelY = dy;
+    state.pointerVelX = dx;
+
+    if (!state.isFinished) {
+        applyPull(dy * 1.1);
+        state.sideSwayVel += dx * 0.018;
+
+        // Detect crisp sideways flick/pull to tear along perforation
+        if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.45) {
+            tearSheet(Math.sign(dx));
+            state.isDragging = false;
+        }
+    }
+
+    state.lastX = x;
+    state.lastY = y;
+}
+
+function handleUp() {
+    if (!state.isDragging) return;
+    state.isDragging = false;
+    if (!state.isFinished && Math.abs(state.pointerVelY) > 1.2) {
+        state.velocity = state.pointerVelY * 1.05;
+    }
+}
+
+canvas.addEventListener('mousedown', (e) => handleDown(e.clientX, e.clientY));
+window.addEventListener('mousemove', (e) => handleMove(e.clientX, e.clientY));
+window.addEventListener('mouseup', handleUp);
+
+canvas.addEventListener('touchstart', (e) => {
+    if (e.touches.length > 0) {
+        handleDown(e.touches[0].clientX, e.touches[0].clientY);
+    }
+}, { passive: true });
+
+window.addEventListener('touchmove', (e) => {
+    if (e.touches.length > 0) {
+        handleMove(e.touches[0].clientX, e.touches[0].clientY);
+    }
+}, { passive: true });
+
+window.addEventListener('touchend', handleUp);
+window.addEventListener('touchcancel', handleUp);
+window.addEventListener('blur', handleUp);
+
+// Mouse wheel / trackpad scroll support
+window.addEventListener('wheel', (e) => {
+    if (state.isFinished) return;
+    const delta = e.deltaY * 0.45;
+    state.velocity += delta * 0.22;
+    applyPull(delta * 0.5);
+}, { passive: true });
+
+function update() {
+    // Momentum inertia damping
+    if (!state.isDragging && !state.isFinished) {
+        if (Math.abs(state.velocity) > 0.05) {
+            applyPull(state.velocity);
+            state.velocity *= 0.94;
+        } else {
+            state.velocity = 0;
+        }
+    }
+
+    // Subtle horizontal pendulum damping
+    const swayForce = -state.sideSway * 0.065;
+    state.sideSwayVel = (state.sideSwayVel + swayForce) * 0.87;
+    state.sideSway += state.sideSwayVel;
+
+    // Update torn falling paper strips under gravity
+    for (let i = state.fallingStrips.length - 1; i >= 0; i--) {
+        const strip = state.fallingStrips[i];
+        strip.vy += 0.58; // Gravity
+        strip.vx *= 0.985;
+        strip.yOffset += strip.vy;
+        strip.xOffset += strip.vx + Math.sin(strip.yOffset * 0.025) * 0.9;
+        strip.rot += strip.vRot;
+
+        // Remove strip permanently once off-screen
+        if (strip.yOffset > height + 350) {
+            state.fallingStrips.splice(i, 1);
+        }
+    }
+}
+
+/**
+ * Renders the exact isometric 3D flat-shaded vector toilet paper roll
+ */
+function render() {
+    // 1. Pure #000000 Black Background
+    ctx.fillStyle = COLORS.bg;
+    ctx.fillRect(0, 0, width, height);
+
+    const g = getGeometry();
+    const R = g.outerRadius;
+    const r = g.innerRadius;
+    const rx = g.rightCenterX;
+    const ry = g.rightCenterY;
+    const lx = g.leftCenterX;
+    const ly = g.leftCenterY;
+    const dx = g.dx;
+    const dy = g.dy;
+
+    // Tangent angle where the top paper sheet leaves the left side of the cylinder
+    const tangentAngle = Math.PI + 0.06;
+    const cosT = Math.cos(tangentAngle);
+    const sinT = Math.sin(tangentAngle);
+
+    // Tangent points on left & right circles
+    const leftTangentX = lx + R * cosT;
+    const leftTangentY = ly + R * sinT;
+    const rightTangentX = rx + R * cosT;
+    const rightTangentY = ry + R * sinT;
+
+    // Top-right tangent where the cylinder silhouette meets the right circular face
+    const topAngle = -Math.PI * 0.5 + 0.235;
+    const rightTopX = rx + R * Math.cos(topAngle);
+    const rightTopY = ry + R * Math.sin(topAngle);
+
+    // Bottom tangent on the right circular face
+    const bottomAngle = Math.PI * 0.5 + 0.235;
+    const rightBottomX = rx + R * Math.cos(bottomAngle);
+    const rightBottomY = ry + R * Math.sin(bottomAngle);
+    const leftBottomX = lx + R * Math.cos(bottomAngle);
+    const leftBottomY = ly + R * Math.sin(bottomAngle);
+
+    const visibleDrop = Math.min(state.hangingLength, height + 240);
+    const swayOffset = Math.max(-28, Math.min(28, state.sideSway));
+
+    // 2. Under-Roll Dark Gray Cylinder Shadow (#555555)
+    ctx.fillStyle = COLORS.underShadowGray;
+    ctx.beginPath();
+    ctx.moveTo(leftTangentX, leftTangentY);
+    ctx.lineTo(rightTangentX, rightTangentY);
+    ctx.lineTo(rightBottomX, rightBottomY);
+    ctx.lineTo(leftBottomX, leftBottomY);
+    ctx.arc(lx, ly, R, bottomAngle, tangentAngle, false);
+    ctx.closePath();
+    ctx.fill();
+
+    // 3. Main Crisp White Paper Band (#FFFFFF) — only drawn while paper remains on roll
+    if (!state.isFinished) {
+        ctx.fillStyle = COLORS.paperWhite;
+        ctx.beginPath();
+        ctx.moveTo(leftTangentX + swayOffset, leftTangentY + visibleDrop);
+        ctx.lineTo(leftTangentX, leftTangentY);
+        ctx.arc(lx, ly, R, tangentAngle, topAngle, false);
+        ctx.lineTo(rightTopX, rightTopY);
+        ctx.arc(rx, ry, R, topAngle, tangentAngle, true);
+        ctx.lineTo(rightTangentX + swayOffset, rightTangentY + visibleDrop);
+        ctx.closePath();
+        ctx.fill();
+
+        // 4. Crisp Black Dashed Perforation Lines (#111111) matching reference spacing & angle
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(leftTangentX + swayOffset, leftTangentY + visibleDrop);
+        ctx.lineTo(leftTangentX, leftTangentY);
+        ctx.arc(lx, ly, R, tangentAngle, topAngle, false);
+        ctx.lineTo(rightTopX, rightTopY);
+        ctx.arc(rx, ry, R, topAngle, tangentAngle, true);
+        ctx.lineTo(rightTangentX + swayOffset, rightTangentY + visibleDrop);
+        ctx.closePath();
+        ctx.clip();
+
+        ctx.strokeStyle = COLORS.perforation;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 6]);
+
+        const arcAngleSpan = (topAngle + Math.PI * 2) - tangentAngle;
+        const arcLength = R * arcAngleSpan;
+        const totalPathLen = arcLength + visibleDrop;
+        const phase = state.unrolledTotal % SHEET_LENGTH;
+
+        for (let dist = phase; dist < totalPathLen; dist += SHEET_LENGTH) {
+            let pLeftX, pLeftY, pRightX, pRightY;
+
+            if (dist <= arcLength) {
+                const theta = topAngle - (dist / R);
+                pRightX = rx + R * Math.cos(theta);
+                pRightY = ry + R * Math.sin(theta);
+                pLeftX = pRightX + dx;
+                pLeftY = pRightY + dy;
+            } else {
+                const dropDist = dist - arcLength;
+                const t = visibleDrop > 0 ? dropDist / visibleDrop : 0;
+                const curSway = swayOffset * t;
+                pLeftX = leftTangentX + curSway;
+                pLeftY = leftTangentY + dropDist;
+                pRightX = rightTangentX + curSway;
+                pRightY = rightTangentY + dropDist;
+            }
+
+            ctx.beginPath();
+            ctx.moveTo(pLeftX, pLeftY);
+            ctx.lineTo(pRightX, pRightY);
+            ctx.stroke();
+        }
+        ctx.restore();
+    }
+
+    // 5. Render Any Torn Falling Strips
+    for (const strip of state.fallingStrips) {
+        ctx.save();
+        const baseLeftX = leftTangentX + strip.xOffset;
+        const baseLeftY = leftTangentY + strip.yOffset;
+        const baseRightX = rightTangentX + strip.xOffset;
+        const baseRightY = rightTangentY + strip.yOffset;
+
+        const midX = (baseLeftX + baseRightX) * 0.5;
+        const midY = baseLeftY + strip.length * 0.5;
+        ctx.translate(midX, midY);
+        ctx.rotate(strip.rot);
+        ctx.translate(-midX, -midY);
+
+        ctx.fillStyle = COLORS.paperWhite;
+        ctx.beginPath();
+        ctx.moveTo(baseLeftX, baseLeftY);
+        ctx.lineTo(baseRightX, baseRightY);
+        ctx.lineTo(baseRightX, baseRightY + strip.length);
+        ctx.lineTo(baseLeftX, baseLeftY + strip.length);
+        ctx.closePath();
+        ctx.fill();
+
+        // Dashed perforation lines on the falling strip
+        ctx.strokeStyle = COLORS.perforation;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 6]);
+        for (let d = SHEET_LENGTH; d < strip.length - 10; d += SHEET_LENGTH) {
+            ctx.beginPath();
+            ctx.moveTo(baseLeftX, baseLeftY + d);
+            ctx.lineTo(baseRightX, baseRightY + d);
+            ctx.stroke();
+        }
+
+        ctx.restore();
+    }
+
+    // 6. Right Circular Side Face (#D9D9D9) — shrinks down to thin core rim when finished
+    ctx.fillStyle = COLORS.sideGray;
+    ctx.beginPath();
+    ctx.arc(rx, ry, R, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 7. Solid Black Inner Cardboard Core Hole (#000000)
+    ctx.fillStyle = COLORS.bg;
+    ctx.beginPath();
+    ctx.arc(rx, ry, r, 0, Math.PI * 2);
+    ctx.fill();
+}
+
+function loop() {
+    update();
+    render();
+    requestAnimationFrame(loop);
+}
+
+window.onload = function () {
+    loop();
+};
+</script>
+</body>
+</html>
