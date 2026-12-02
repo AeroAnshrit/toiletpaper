@@ -76,9 +76,11 @@ function getGeometry() {
     const isPortrait = height > width;
 
     // Compact reference scale (~115px outer radius on standard desktop)
-    const unit = isPortrait
-        ? minDim * 0.36
-        : minDim * 0.30;
+    // Big, but never wider than ~90% of the screen (roll spans ~3.45 units wide)
+    const unit = Math.min(
+        isPortrait ? minDim * 0.36 : minDim * 0.30,
+        (width * 0.9) / 3.45
+    );
 
     // Remaining paper fraction (1.0 = full roll, 0.0 = down to core)
     const remaining = Math.max(0, 1 - state.unrolledTotal / TOTAL_ROLL_CAPACITY);
@@ -97,7 +99,7 @@ function getGeometry() {
     const dy = Math.sin(isoAngle) * depthLen;
 
     // Center of the right circular side face
-    const rightCenterX = width * 0.5 + (-dx * 0.42);
+    const rightCenterX = width * 0.5 - dx * 0.5;
     const rightCenterY = (isPortrait ? height * 0.42 : height * 0.47) + (-dy * 0.32);
 
     // Center of the left back circular face
